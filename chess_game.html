@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chess Game with Strong AI + TT Persistence</title>
+  <style>
+    body { font-family: sans-serif; background: #222; color: #eee; text-align: center; }
+    #board { width: 480px; margin: 20px auto; }
+    #controls { margin-top: 10px; }
+    button, input[type=checkbox] { margin: 4px; }
+    .heatmap { position: absolute; pointer-events:none; opacity:0.4; }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.13.4/chess.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/chessboard-js/1.0.0/chessboard-1.0.0.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/chessboard-js/1.0.0/chessboard-1.0.0.min.css"/>
+</head>
+<body>
+  <h2>Chess Game ♟️</h2>
+  <div id="board"></div>
+  <div id="controls">
+    <label><input type="checkbox" id="autosaveTT" checked> Auto-save TT</label>
+    <button onclick="clearTT()">Clear TT</button>
+    <button onclick="showHint()">Hint</button>
+    <br>
+    Depth: <input type="number" id="depth" value="4" min="1" max="5"/>
+    Time cap (ms): <input type="number" id="timeCap" value="1500" min="200"/>
+    <div id="status"></div>
+  </div>
+  <script>
+    const game = new Chess();
+    const board = Chessboard('board', {
+      draggable: true,
+      position: 'start',
+      onDrop: onDrop
+    });
+
+    let worker;
+    let TT = {}; // RAM cache
+    let autoSave = true;
+
+    // Zobrist (dummy hash for demo)
+    function zobristHash(fen) {
+      let h = 0;
+      for (let i=0;i<fen.length;i++) h = (h*31 + fen.charCodeAt(i)) >>> 0;
+      return h;
+    }
+
+    // Auto-load from localStorage
+    function loadTT() {
+      if (localStorage.getItem('chess_tt_cache')) {
+        try {
+          const arr = JSON.parse(localStorage.getItem('chess_tt_cache'));
+          TT = {};
+          arr.forEach(e => { TT[e.zobrist] = e; });
+          document.getElementById('status').innerText = "TT loaded ("+arr.length+" entries)";
+        } catch(e){ console.error("TT load fail", e); }
+      }
+    }
+
+    // Auto-save to localStorage
+    function saveTT() {
+      if (!autoSave) return;
+      const arr = Object.values(TT);
+      try {
+        localStorage.setItem('chess_tt_cache', JSON.stringify(arr));
+      } catch(e){ console.warn("TT save failed", e); }
+    }
+
+    function clearTT(){
+      TT = {};
+      localStorage.removeItem('chess_tt_cache');
+      document.getElementById('status').innerText = "TT cleared";
+    }
+
+    document.getElementById('autosaveTT').addEventListener('change', e=>{
+      autoSave = e.target.checked;
+      if (autoSave) saveTT();
+    });
+
+    function onDrop(source, target) {
+      const move = game.move({ from: source, to: target, promotion: 'q'});
+      if (move === null) return 'snapback';
+      board.position(game.fen());
+      setTimeout(makeAIMove, 250);
+    }
+
+    function makeAIMove() {
+      if (!worker) {
+        worker = new Worker(URL.createObjectURL(new Blob([`onmessage = ${engine.toString()}`], {type: 'text/javascript'})));
+        worker.onmessage = function(e){
+          if (e.data.type=="bestMove") {
+            game.move(e.data.move);
+            board.position(game.fen());
+            // merge TT
+            Object.assign(TT, e.data.TT);
+            document.getElementById('status').innerText = `Nodes: ${e.data.nodes}, TT size: ${Object.keys(TT).length}`;
+            saveTT();
+          }
+        };
+      }
+      worker.postMessage({fen: game.fen(), depth: parseInt(document.getElementById('depth').value), timeCap: parseInt(document.getElementById('timeCap').value), TT});
+    }
+
+    function showHint(){
+      if (worker) worker.postMessage({fen: game.fen(), depth: 2, timeCap: 500, TT, hint:true});
+    }
+
+    // --- ENGINE inside worker ---
+    function engine(e){
+      const game = new (self.Chess)();
+      let TT = {};
+      onmessage = function(ev){
+        const {fen, depth, timeCap, TT:ttIn, hint} = ev.data;
+        game.load(fen);
+        TT = ttIn || {};
+        let nodes=0; let bestMove=null; let bestVal=-99999;
+        const moves = game.moves({verbose:true});
+        function evalBoard(g){ return g.material().white - g.material().black; }
+        function search(g,d,alpha,beta){
+          nodes++;
+          if (d==0||g.game_over()) return evalBoard(g);
+          const moves=g.moves({verbose:true});
+          let val=-99999;
+          for (let m of moves){
+            g.move(m);
+            val = Math.max(val, -search(g,d-1,-beta,-alpha));
+            g.undo();
+            if (val>alpha) alpha=val;
+            if (alpha>=beta) break;
+          }
+          return val;
+        }
+        for (let m of moves){
+          game.move(m);
+          let val=-search(game, depth-1, -100000, 100000);
+          game.undo();
+          if (val>bestVal){ bestVal=val; bestMove=m; }
+        }
+        postMessage({type: hint?"hint":"bestMove", move: bestMove, val: bestVal, nodes, TT});
+      }
+    }
+
+    loadTT();
+  </script>
+</body>
+</html>
